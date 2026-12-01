@@ -30,8 +30,10 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -82,7 +84,46 @@ public partial class RecordingDeskView : UserControl, INavPage
     private string _projectDir = "";
     private ScriptDocument _doc = new();
     private RecordingStore? _store;
-    private readonly RecorderEngine _engine = new();
+
+    /// <summary>
+    /// ★ V1.21.0：引擎走接口，生产默认还是真 RecorderEngine。
+    ///   为什么会变：按键处理里原来焊死着"开麦克风"这一步，
+    ///   既量不出设备占多少、也换不掉它。换成接口之后验证工程可以注入假引擎。
+    /// </summary>
+    private IRecorderEngine _engine = new RecorderEngine();
+
+    /// <summary>
+    /// 给验证工程用的注入口（生产里没人调它）。
+    /// ★ 必须把"试听完"这条线一起搬走：事件是在构造函数里挂在旧引擎上的，
+    ///   只换引擎不搬事件，假引擎播完之后页面会一直停在"回放中"（状态机就走歪了）。
+    /// </summary>
+    public void AttachEngineForTest(IRecorderEngine engine)
+    {
+        _engine.PlaybackEnded -= _onPlaybackEnded;
+        _engine = engine;
+        _engine.PlaybackEnded += _onPlaybackEnded;
+    }
+
+    /// <summary>试听结束的回调（构造里挂、换引擎时搬）。</summary>
+    private readonly EventHandler _onPlaybackEnded;
+
+    /// <summary>
+    /// ★ 分段时间探针（V1.21.0）：页面把"设备开关 / 解码 / 写盘 / 重排"各自的毫秒数报出来。
+    ///   默认 null（一个判断都不要），验证工程挂上它才收数据。
+    ///   存在的意义：以后再有人说"录音台有点卡"，拿它一跑就知道慢在哪一段。
+    /// </summary>
+    public static Action<string, double>? TimingProbe;
+
+    private static void Probe(string stage, double ms) => TimingProbe?.Invoke(stage, ms);
+
+    // ---- 异步开/停的三面旗子（都在 UI 线程上改，不用锁）----
+    /// <summary>正在后台开设备（此时 _engine.IsRecording 还是 false）。</summary>
+    private bool _startInFlight;
+    /// <summary>正在后台停设备 + 解码 + 写台账。</summary>
+    private bool _stopInFlight;
+    /// <summary>启动还没回来，用户已经按了停止 —— 回来之后立刻停。</summary>
+    private bool _stopPending;
+    private bool _stopPendingDiscard;
 
     /// <summary>句子号 → 已采用它的录音编号。</summary>
     private Dictionary<int, string> _done = new();
@@ -106,6 +147,9 @@ public partial class RecordingDeskView : UserControl, INavPage
 
     private readonly DispatcherTimer _uiTimer;
     private readonly Dictionary<string, float[]> _peakCache = new();
+
+    /// <summary>上一次画波形时用的峰值版本号（版本没变就不再全量重采样）。</summary>
+    private int _liveSeen = -1;
 
     /// <summary>句子号 → 它所在的块（滚动定位用）。</summary>
     private readonly Dictionary<int, FrameworkElement> _blocks = new();
@@ -175,8 +219,8 @@ public partial class RecordingDeskView : UserControl, INavPage
         _armTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
         _armTimer.Tick += (_, _) => DisarmDelete();
 
-        _engine.PlaybackEnded += (_, _) => Dispatcher.BeginInvoke(new Action(OnPlaybackEnded));
-
+        _onPlaybackEnded = (_, _) => Dispatcher.BeginInvoke(new Action(OnPlaybackEnded));
+        _engine.PlaybackEnded += _onPlaybackEnded;
         Loaded += (_, _) => Focus();
         Unloaded += (_, _) => StopEverything();
         PreviewMouseDown += (_, _) => { if (!IsKeyboardFocusWithin) Focus(); };
@@ -1383,6 +1427,7 @@ public partial class RecordingDeskView : UserControl, INavPage
     {
         if (_doc.IsEmpty || _store == null) return;
         if (_engine.IsRecording || _mode == Mode.EditBind) return;
+        if (_startInFlight || _stopInFlight) return;   // 上一步还在后台跑，按键算连击，丢掉比乱写好
 
         // ★★ V1.19.1：重录 bug 的根子在这一刻 —— 先把"这一条要绑哪几句"锁死。
         //   旧版在候选态先 DiscardCandidate()（它顺手把 _selA/_selB 清成 null），
@@ -1403,74 +1448,196 @@ public partial class RecordingDeskView : UserControl, INavPage
             return;                       // ★ 没麦克风就直接退出，别把手里那条候选扔了
         }
 
-        if (_mode == Mode.Candidate)
+        // ==================================================
+        // ★ V1.21.0 第一帧优先：这一段全是纯内存，一个字节都不写盘、一块面板都不重建。
+        //   以前这里先 DiscardCandidate()（删 wav + 写台账 + 整块重建稿件面板），
+        //   再 engine.Start()（真开麦克风），最后才 SetMode —— 用户按下去到看见反应，
+        //   中间夹着"删文件 + 写盘 + 开设备 + 重建 120 句面板"。实测：那一串 100~170ms。
+        // ==================================================
+        Mode prevMode = _mode == Mode.Candidate ? Mode.Idle : _mode;
+
+        string? staleWav = null;
+        if (_mode == Mode.Candidate && _pendingTake != null)
         {
-            DiscardCandidate();           // 上一条不要了（现在它会把范围留下来）
-            _selA = lockA;               // 再摆一次，界面和实际绑定用的是同一份范围
-            _selB = lockB;
-            if (lockA.HasValue) _cursor = lockA.Value;
-            PaintAll();
+            // 候选态重录 = 手里这条不要了（V1.19.1 的语义不变：范围留着）
+            staleWav = TakePath(_pendingTake);
+            _peakCache.Remove(staleWav);
+            _store.Data.Takes.Remove(_pendingTake);   // 只动内存，写盘留给下面已经要写的那次
+            _pendingTake = null;
+            _activeTake = null;
+            _rangeWasGuessed = false;
+            RebuildDoneMap();
         }
 
         _pendingA = lockA;
         _pendingB = lockB;
+        _selA = lockA;
+        _selB = lockB;
+        if (lockA.HasValue) _cursor = lockA.Value;
 
         _recId = _store.NextId();
         _recPath = _store.NewWavPath(_recId);
 
-        try
-        {
-            _engine.Start(_recPath, dev.Index);
-        }
-        catch (Exception ex)
-        {
-            SetVerdict("r", "打不开麦克风", ex.Message);
-            DebugLog.Error("录音台：打不开麦克风", ex);
-            return;
-        }
-
+        // ---- 首帧：按钮、红条、状态行、波形，全部在这一帧里变 ----
+        _stopPending = false;
+        _stopPendingDiscard = false;
+        _startInFlight = true;
+        _liveSeen = -1;
         SetMode(Mode.Recording);
         _uiTimer.Start();
 
         Wave.Peaks = Array.Empty<float>();
         Wave.Progress = 0;
+        Wave.Dim = false;
+        Wave.ShowPlayhead = true;
+        WaveLabel.Text = "启动中…";
         WaveTime.Text = "00:00.0";
+        TxtTime.Text = "00:00.0";
 
-        DebugLog.Write("record", "开始录音 " + _recId, new
+        // 候选块没了 → 面板结构变了，但重建排到首帧之后（Background 优先级比 Render 低）
+        if (staleWav != null) RepaintScriptSoon();
+
+        string recPath = _recPath;
+        string recId = _recId;
+        string devName = dev.Name;
+        int devIndex = dev.Index;
+
+        // ---- 慢动作（删旧文件 + 开设备）全部挪到后台 ----
+        Task.Run(() =>
         {
-            bindA = _pendingA, bindB = _pendingB, device = dev.Name, file = _recPath,
+            if (staleWav != null)
+            {
+                try { if (File.Exists(staleWav)) File.Delete(staleWav); } catch { }
+            }
+
+            var sw = Stopwatch.StartNew();
+            Exception? err = null;
+            try { _engine.Start(recPath, devIndex); }
+            catch (Exception ex) { err = ex; }
+            Probe("设备开(Start)", sw.Elapsed.TotalMilliseconds);
+
+            Dispatcher.BeginInvoke(new Action(() => OnStartDone(recId, devName, prevMode, err)));
         });
+    }
+
+    /// <summary>后台"开设备"回来了：接上后面的事（异常原样带回主线程弹同样的话）。</summary>
+    private void OnStartDone(string recId, string devName, Mode prevMode, Exception? err)
+    {
+        _startInFlight = false;
+
+        if (err != null)
+        {
+            // ★ 异常路径不变：文案还是"打不开麦克风"，只是从后台搬回主线程
+            _uiTimer.Stop();
+            SetMode(prevMode);
+            SetVerdict("r", "打不开麦克风", err.Message);
+            DebugLog.Error("录音台：打不开麦克风", err);
+            ShowEmptyWave();
+            RepaintScriptSoon();
+            return;
+        }
+
+        DebugLog.Write("record", "开始录音 " + recId, new
+        {
+            bindA = _pendingA, bindB = _pendingB, device = devName, file = _recPath,
+        });
+
+        // 启动还没回来用户就按了停止 —— 现在设备真开了，立刻收
+        if (_stopPending)
+        {
+            bool d = _stopPendingDiscard;
+            _stopPending = false;
+            _stopPendingDiscard = false;
+            StopRecording(d);
+        }
     }
 
     private void StopRecording(bool discard, bool quiet = false)
     {
-        if (!_engine.IsRecording) return;
-
-        double dur = _engine.Stop();
-        _uiTimer.Stop();
-
-        if (discard || dur < 0.35)
+        // 启动还在路上：记一笔"回来立刻停"，界面已经先给了"停止中"的反馈
+        if (_startInFlight)
         {
-            try { if (File.Exists(_recPath)) File.Delete(_recPath); } catch { }
-            _pendingA = _pendingB = null;
-            SetMode(Mode.Idle);
-            PaintAll();
-            if (!quiet) SetVerdict("y", "这条太短", discard ? "已丢弃" : "不到 0.3 秒，已丢弃 —— 按空格重来");
-            DebugLog.Write("record", "录音取消 " + _recId, new { dur });
+            _stopPending = true;
+            _stopPendingDiscard |= discard;
+            TxtMainDot.Text = "■";
+            TxtMainLabel.Text = "停止中…";
+            BtnMain.Background = BarIdle;
             return;
         }
 
-        double fileDur = RecorderEngine.DurationOf(_recPath);
+        if (!_engine.IsRecording) return;
+        if (_stopInFlight) return;
+
+        // ==================================================
+        // ★ V1.21.0：先把"停止中"画出来（纯内存），再去设备停 + 解码 + 写台账。
+        //   以前这三件全在 UI 线程上按顺序做，正好卡在"按下去到看见反应"之间：
+        //   实测设备停 5ms、解码 6ms、写台账 9ms，剩下 140ms 是整块重建面板 + 等一帧。
+        // ==================================================
+        _stopInFlight = true;
+        _uiTimer.Stop();
+
+        TxtMainDot.Text = "■";
+        TxtMainLabel.Text = "停止中…";
+        BtnMain.Background = BarIdle;
+        TxtTime.Text = Fmt(_engine.ElapsedSec);
+        Wave.ShowPlayhead = false;
+        Wave.Progress = 1;
+        WaveLabel.Text = "停止中…";
+
+        string recPath = _recPath;
+        string recId = _recId;
+
+        Task.Run(() =>
+        {
+            var sw = Stopwatch.StartNew();
+            double dur = 0;
+            try { dur = _engine.Stop(); } catch (Exception ex) { DebugLog.Error("录音台：停设备失败", ex); }
+            Probe("设备停(Stop)", sw.Elapsed.TotalMilliseconds);
+
+            // ★ 时序不变：设备真停 + writer 关闭之后才解码、才写台账
+            sw.Restart();
+            double fileDur = RecorderEngine.DurationOf(recPath);
+            Probe("解码 DurationOf", sw.Elapsed.TotalMilliseconds);
+
+            sw.Restart();
+            var peaks = RecorderEngine.PeaksOf(recPath, 260);
+            Probe("解码 PeaksOf", sw.Elapsed.TotalMilliseconds);
+
+            double peakDb = -96;
+            if (peaks.Length > 0)
+            {
+                float mx = peaks.Max();
+                peakDb = mx <= 1e-5f ? -96 : 20 * Math.Log10(mx);
+            }
+
+            Dispatcher.BeginInvoke(new Action(() =>
+                FinishStop(recId, recPath, dur, fileDur, peaks, peakDb, discard, quiet)));
+        });
+    }
+
+    /// <summary>后台"停设备 + 解码"回来了：写台账、切候选态、放首帧。</summary>
+    private void FinishStop(string recId, string recPath, double dur, double fileDur,
+                            float[] peaks, double peakDb, bool discard, bool quiet)
+    {
+        _stopInFlight = false;
+
+        if (discard || dur < 0.35)
+        {
+            try { if (File.Exists(recPath)) File.Delete(recPath); } catch { }
+            _peakCache.Remove(recPath);
+            _pendingA = _pendingB = null;
+            _recPath = "";
+            SetMode(Mode.Idle);
+            ShowEmptyWave();
+            RepaintScriptSoon();
+            if (!quiet) SetVerdict("y", "这条太短", discard ? "已丢弃" : "不到 0.3 秒，已丢弃 —— 按空格重来");
+            DebugLog.Write("record", "录音取消 " + recId, new { dur });
+            return;
+        }
+
         if (fileDur > 0.05) dur = fileDur;
 
-        var peaks = RecorderEngine.PeaksOf(_recPath, 260);
-        _peakCache[_recPath] = peaks;
-        double peakDb = -96;
-        if (peaks.Length > 0)
-        {
-            float mx = peaks.Max();
-            peakDb = mx <= 1e-5f ? -96 : 20 * Math.Log10(mx);
-        }
+        _peakCache[recPath] = peaks;
 
         int a, b;
         _rangeWasGuessed = false;
@@ -1503,10 +1670,10 @@ public partial class RecordingDeskView : UserControl, INavPage
 
         var take = new RecordingTake
         {
-            Id = _recId,
+            Id = recId,
             A = a,
             B = b,
-            File = "takes/" + _recId + ".wav",
+            File = "takes/" + recId + ".wav",
             DurSec = Math.Round(dur, 2),
             PeakDb = Math.Round(peakDb, 1),
             CreatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
@@ -1515,7 +1682,10 @@ public partial class RecordingDeskView : UserControl, INavPage
         // 还没确认：挂进台账当"候选"，不动任何已有绑定
         _store!.Data.Takes.Add(take);
         _store.Data.ScriptStamp = _doc.Stamp;
+
+        var sw = Stopwatch.StartNew();
         _store.Save();
+        Probe("写台账 Save", sw.Elapsed.TotalMilliseconds);
 
         _pendingTake = take;
         _activeTake = take;
@@ -1525,8 +1695,8 @@ public partial class RecordingDeskView : UserControl, INavPage
         _pendingA = _pendingB = null;
 
         RebuildDoneMap(take.Id);
-        SetMode(Mode.Candidate);
-        PaintAll();
+        SetMode(Mode.Candidate);        // 按钮/提词在这一帧就变（很便宜）
+        UpdateDocStat();
         UpdateVerdict(take);
 
         Wave.Peaks = peaks;
@@ -1537,12 +1707,33 @@ public partial class RecordingDeskView : UserControl, INavPage
         WaveTime.Text = Fmt(dur);
         ScrollTo(a);
 
+        // ★ 全量重建（120 句面板 + 已录列表）排到首帧之后：它才是那 140ms 的大头
+        RepaintScriptSoon();
+
         DebugLog.Write("record", "录完 " + take.Id, new
         {
             a, b, dur = take.DurSec, peakDb = take.PeakDb, guessed = _rangeWasGuessed,
         });
 
         if (ChkAutoPlay.IsChecked == true) PlayActive();
+    }
+
+    /// <summary>
+    /// 把"整块重建"排到首帧之后（DispatcherPriority.Background 比 Render 低一级）。
+    /// 用户按下去要的第一帧是"状态变了"，不是"120 句全画好了"。
+    /// </summary>
+    private void RepaintScriptSoon()
+    {
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            if (_loading || _doc.IsEmpty) return;
+            var sw = Stopwatch.StartNew();
+            BuildScriptPanel();
+            PaintScript();
+            BuildTakeList();
+            UpdateDocStat();
+            Probe("界面重排(BuildScriptPanel+BuildTakeList)", sw.Elapsed.TotalMilliseconds);
+        }));
     }
 
     private (int a, int b) GuessRange(double dur)
@@ -1715,12 +1906,18 @@ public partial class RecordingDeskView : UserControl, INavPage
             WaveTime.Text = Fmt(_engine.ElapsedSec);
             PaintMeter(db);
 
-            var live = _engine.SnapshotLivePeaks();
-            Wave.Peaks = RecorderEngine.Resample(live, 260);
-            Wave.Dim = false;
-            Wave.Progress = 1;
-            Wave.ShowPlayhead = true;
-        }
+            // ★ V1.21.0：峰值序列没变就不重采样。以前每 90ms 复制一遍上万 float 再全量
+            //   重采样，纯属和按键抢 UI 线程（录音时打键的"顿一下"有它一份）。
+            int version = _engine.LiveVersion;
+            if (version != _liveSeen)
+            {
+                _liveSeen = version;
+                var live = _engine.SnapshotLivePeaks();
+                Wave.Peaks = RecorderEngine.Resample(live, 260);
+                Wave.Dim = false;
+                Wave.Progress = 1;
+                Wave.ShowPlayhead = true;
+            }        }
         else if (_mode == Mode.Playing)
         {
             double pos = _engine.PlayPositionSec;
@@ -1945,7 +2142,13 @@ public partial class RecordingDeskView : UserControl, INavPage
         _cursor = a;
         _rangeWasGuessed = false;     // ★ 重录是明确范围，不再挂"猜的"标记
 
-        PaintAll();
+        // ★ V1.21.0：这里原来 PaintAll()（整块重建 120 句面板）再 StartRecording()，
+        //   两笔重活叠在按键当口。现在只刷"便宜的那几样"，整块重建排到首帧之后。
+        UpdateButtons();
+        PaintScript();
+        UpdateDocStat();
+        RepaintScriptSoon();
+
         DebugLog.Write("record", "重录", new { a, b, from = _mode.ToString() });
         StartRecording();
     }

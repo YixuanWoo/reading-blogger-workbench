@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- ============================================================
+       录音响应验证（RecordingLatencyVerify）
+
+       这是什么：
+         一个无头（真窗口但不给用户看）的验证程序：给录音台打真 WPF 按键，
+         量「按键 → 首帧渲染完成」的毫秒数，三个动作（空格开始 / 空格停止 / R 重录）
+         各取样 N 次，落 CSV 并打印「通过 N 项，失败 M 项」。
+
+       为什么引用界面层工程：
+         要测的是页面自己的按键处理路径（OnPreviewKeyDown → 状态切换 → 重排），
+         在验证工程里另抄一份逻辑等于自我印证，测不出接线。
+
+       为什么带 NoFake 这个编译开关（命令行参数写法见 README.md）：
+         修复前的 HEAD 还没有 IRecorderEngine 接口，假引擎无处落脚。
+         用 NoFake 把这个文件摘掉，同一份 Program.cs 就能在旧代码上编译并跑 real 口径
+         —— 这样"修复前"的数字也是用同一套测量逻辑量出来的。
+
+       不引第三方包（项目红线）。NAudio 是通过引用工作台工程传递进来的。
+       ============================================================ -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>RecordingLatencyVerify</RootNamespace>
+    <AssemblyName>RecordingLatencyVerify</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>12.0</LangVersion>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <!-- 假引擎只在打过补丁的代码上存在；修复前的 HEAD 用 -p:NoFake=true 编译 -->
+  <PropertyGroup Condition="'$(NoFake)' == 'true'">
+    <DefineConstants>$(DefineConstants);NOFAKE</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(NoFake)' == 'true'">
+    <Compile Remove="FakeEngine.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\工作台\工作台.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -42,8 +42,54 @@ public sealed class AudioInputDevice
     public override string ToString() => Name;
 }
 
+/// <summary>
+/// 录音引擎的最小接口（V1.21.0）。
+///
+/// 【为什么要有这一层】
+///   页面以前直接 new RecorderEngine()，等于把"开麦克风"焊死在按键处理里 ——
+///   量"按键到界面反应"到底慢在设备还是慢在重排时，没办法把设备换成一个
+///   耗时可控的替身。有了这个接口，验证工程能注入一个"按配置睡 40/120ms"的假引擎，
+///   把两笔账分开。生产路径默认仍然是真 RecorderEngine，一个字节的行为都不变。
+///
+/// 【为什么接口放在这个文件里】
+///   它跟 RecorderEngine 是一体两面，拆去别处反而难找；Core 层不许出现设备相关的东西，
+///   所以也不能下沉到 LiteCut.Core。
+/// </summary>
+public interface IRecorderEngine : IDisposable
+{
+    /// <summary>试听自然结束（播完 / 被停）。</summary>
+    event EventHandler? PlaybackEnded;
+
+    bool IsRecording { get; }
+    bool IsPlaying { get; }
+
+    /// <summary>正在写的 wav 路径（没在录就是空）。</summary>
+    string CurrentPath { get; }
+
+    /// <summary>已经录了多久（秒）。</summary>
+    double ElapsedSec { get; }
+
+    /// <summary>当前电平（dBFS，-96 表示静音）。</summary>
+    double LevelDb { get; }
+
+    /// <summary>实时峰值序列的版本号（变了才需要重采样画波形）。</summary>
+    int LiveVersion { get; }
+
+    double PlayPositionSec { get; }
+    double PlayTotalSec { get; }
+
+    /// <summary>最后一次录音的时长（Stop 之后有效，取自引擎自己的时钟）。</summary>
+    double LastDurationSec { get; }
+
+    void Start(string wavPath, int deviceIndex);
+    double Stop();
+    void Play(string wavPath);
+    void StopPlay();
+    float[] SnapshotLivePeaks();
+}
+
 /// <summary>麦克风录音 + 试听。一个页面一个实例，离开页面就 Dispose。</summary>
-public sealed class RecorderEngine : IDisposable
+public sealed class RecorderEngine : IRecorderEngine
 {
     // ---- 录音 ----
     private WaveInEvent? _waveIn;
@@ -53,6 +99,7 @@ public sealed class RecorderEngine : IDisposable
     private readonly List<float> _live = new();// 录音过程中的峰值序列（画实时波形）
     private readonly object _liveLock = new();
     private volatile bool _stopping;
+    private int _liveVersion;                  // 每次追加峰值就 +1（界面据此决定要不要重采样）
 
     // ---- 试听 ----
     private WaveOutEvent? _out;
@@ -86,6 +133,9 @@ public sealed class RecorderEngine : IDisposable
     {
         lock (_liveLock) return _live.ToArray();
     }
+
+    /// <summary>峰值序列的版本号：变了才需要重采样（90ms 一帧不必每帧都全量重采样）。</summary>
+    public int LiveVersion => Volatile.Read(ref _liveVersion);
 
     // ========================================================
     // 设备
@@ -147,7 +197,7 @@ public sealed class RecorderEngine : IDisposable
             if (e.Exception != null) LastError = e.Exception.Message;
         };
 
-        lock (_liveLock) _live.Clear();
+        lock (_liveLock) { _live.Clear(); _liveVersion++; }
         Volatile.Write(ref _peak, 0);
         _stopping = false;
         CurrentPath = wavPath;
@@ -180,6 +230,7 @@ public sealed class RecorderEngine : IDisposable
         {
             _live.Add(peak);
             if (_live.Count > 40000) _live.RemoveRange(0, 20000);   // 10 分钟的余量，防无限长
+            _liveVersion++;
         }
     }
 
