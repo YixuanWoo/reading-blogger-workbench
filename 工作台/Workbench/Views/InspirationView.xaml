@@ -27,9 +27,12 @@
             </DockPanel>
         </Border>
 
+        <!-- 空态文案由代码按实际情况改写（还剩几条已立项、有没有项目文件夹丢失），
+             这里只是出厂默认那句；MaxWidth + Wrap 是为了长句子不横着溢出去。 -->
         <TextBlock x:Name="TxtEmpty" Visibility="Collapsed"
                    HorizontalAlignment="Center" VerticalAlignment="Center"
                    TextAlignment="Center" FontSize="13" LineHeight="24"
+                   MaxWidth="460" TextWrapping="Wrap"
                    Foreground="{DynamicResource TextFaint}"
                    Text="还没有灵感。&#x0a;&#x0a;点右上角「＋ 记一条灵感」开始。"/>
 

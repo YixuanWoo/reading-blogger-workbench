@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- ============================================================
+       灵感立项验证（InspVerify）
+       「灵感区点了立项，那条是不是立刻从列表里消失、数据是不是一条没少」的无头断言
+
+       这是什么：
+         一个控制台小程序，直接调生产代码（InspirationView + InspirationStore + ProjectStore），
+         跑一张卡要的三类判据：
+           ① 过滤口径：PendingOnly / CountMissingProjectDir（没立项的留、立过项的移出、目录丢了也照样移出）
+           ② 视图行为：列表只显示待立项的行；立项当刻同页就消失；空态文案说清「在『进行中』」
+           ③ 数据不丢：立项前后 inspiration.json 条目数不变，Id/Title/Note/Channel/CreatedAt 逐字相同，
+                      项目侧 project.json 的标题/说明/频道与灵感那条对得上
+         健康检查.ps1 的门禁项就是跑它。
+
+       为什么要引用界面层工程（工作台）：
+         要断言的正是"灵感页那个列表本身"。另写一份 if 去测过滤等于自我印证 ——
+         测不出「Rebuild 忘了调」「列表还喂着全量」这类真毛病。
+
+       安全闸（为什么没设 LITECUT_DATA_DIR 就拒绝，退出码 2）：
+         这个工具会真的建项目文件夹、真的写 inspiration.json。
+         不设环境变量就落在 %APPDATA%\翊瑄的工作台 + exe 旁的 项目\ ——
+         那是用户的真实配置和真实作品区，写进去就是污染。宁可拒绝，也不"顺手写一下"。
+
+       证据（可选参数）：
+         命令行末尾加 evidence 参数并给一个目录（写法见 Program.cs 头注释），程序会把「立项前列表 /
+         立项后列表 / inspiration.json 全文 / 项目侧 project.json 关键字段 / 逐字段对照」导出成
+         灵感立项-前后对照.json，供交付报告引用。
+       ============================================================ -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <!-- 只是为了能实例化 InspirationView（UserControl）；不 Show 任何窗口 -->
+    <UseWPF>true</UseWPF>
+    <RootNamespace>LiteCut.InspirationVerify</RootNamespace>
+    <AssemblyName>InspVerify</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>12.0</LangVersion>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\工作台\工作台.csproj" />
+  </ItemGroup>
+
+</Project>

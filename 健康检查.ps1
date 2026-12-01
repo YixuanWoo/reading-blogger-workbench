@@ -112,7 +112,8 @@ $mustFiles = @(
     '文档\视觉规范.md',
     '工具\自检\SelfCheck.csproj',
     '工具\隔离验证\IsolationProbe.csproj',
-    '工具\根目录守卫验证\RootGuardVerify.csproj'
+    '工具\根目录守卫验证\RootGuardVerify.csproj',
+    '工具\灵感立项验证\InspVerify.csproj'
 )
 $missing = @()
 foreach ($rel in $mustFiles) {
@@ -224,6 +225,43 @@ try {
     if (Test-Path -LiteralPath $guardDir) { Remove-Item -LiteralPath $guardDir -Recurse -Force }
 } catch { }
 
+# ---------- 3d. 灵感立项（立项后从灵感区移出，T-9568073a） ----------
+# 它**真的会建项目文件夹、真的会写 inspiration.json**，所以要先把数据目录钉到 %TEMP% 下，
+# 跑完只删自己建的那一个目录（路径已绑定，不许通配符）。
+# 顺带把项目根目录也钉进隔离目录（程序内部断言），免得往 exe 旁的「项目\」里建东西。
+Add-Log ''
+Add-Log '== 灵感立项（工具\灵感立项验证）=='
+$inspProj = Join-Path $root '工具\灵感立项验证\InspVerify.csproj'
+$inspDir = Join-Path $env:TEMP ("wb-inspiration-health-{0}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$prevInspDataDir = $env:LITECUT_DATA_DIR
+$env:LITECUT_DATA_DIR = $inspDir
+try {
+    $insp = Invoke-Native $dotnet @('run', '--project', $inspProj, '-c', 'Release', '--nologo')
+} finally {
+    if ($null -eq $prevInspDataDir) {
+        Remove-Item Env:\LITECUT_DATA_DIR -ErrorAction SilentlyContinue
+    } else {
+        $env:LITECUT_DATA_DIR = $prevInspDataDir
+    }
+}
+Add-Log $insp.text
+
+$inspPass = -1
+$inspFail = -1
+$ins = [regex]::Match($insp.text, '灵感立项验证结果：通过\s*(\d+)\s*项，失败\s*(\d+)\s*项')
+if ($ins.Success) {
+    $inspPass = [int]$ins.Groups[1].Value
+    $inspFail = [int]$ins.Groups[2].Value
+}
+
+Add-Check '灵感立项：有结果输出' ($inspPass -ge 0) ($(if ($inspPass -ge 0) { "通过 $inspPass 项" } else { '没看到「灵感立项验证结果：通过 N 项，失败 M 项」' }))
+Add-Check '灵感立项：失败 0 项' (($inspFail -eq 0) -and ($insp.code -eq 0)) ("失败 {0} 项（退出码 {1}）" -f $inspFail, $insp.code)
+
+# 清掉本次的临时数据目录（只删这一个已绑定的路径）
+try {
+    if (Test-Path -LiteralPath $inspDir) { Remove-Item -LiteralPath $inspDir -Recurse -Force }
+} catch { }
+
 # ---------- 4. 仓库状态（只看不判） ----------
 Add-Log ''
 Add-Log '== 仓库状态（只提示，不算失败）=='
@@ -246,7 +284,7 @@ if ([string]::IsNullOrWhiteSpace($LogPath)) {
     $LogPath = Join-Path $env:TEMP ("workbench-health-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
 }
 Add-Log ''
-Add-Log ("结论：{0}（门禁 {1} 项，失败 {2} 项；自检通过 {3} 项、失败 {4} 项；隔离探针通过 {5} 项、失败 {6} 项；根目录守卫通过 {7} 项、失败 {8} 项）" -f $(if ($allOk) { '通过' } else { '不通过' }), $gate.Count, $gateFail.Count, $passCount, $failCount, $probePass, $probeFail, $guardPass, $guardFail)
+Add-Log ("结论：{0}（门禁 {1} 项，失败 {2} 项；自检通过 {3} 项、失败 {4} 项；隔离探针通过 {5} 项、失败 {6} 项；根目录守卫通过 {7} 项、失败 {8} 项；灵感立项通过 {9} 项、失败 {10} 项）" -f $(if ($allOk) { '通过' } else { '不通过' }), $gate.Count, $gateFail.Count, $passCount, $failCount, $probePass, $probeFail, $guardPass, $guardFail, $inspPass, $inspFail)
 Add-Log ("判据：门禁项（[过]/[败]）计入失败并决定退出码；提示项（[注意]）共 {0} 项，只提醒，不计入失败、不影响退出码。" -f $info.Count)
 try {
     [System.IO.File]::WriteAllLines($LogPath, $logLines, (New-Object System.Text.UTF8Encoding($true)))
@@ -266,6 +304,7 @@ if ($Json) {
         selftest      = [ordered]@{ exitCode = $self.code; passed = $passCount; failed = $failCount; failures = $failures }
         isolation     = [ordered]@{ exitCode = $probe.code; passed = $probePass; failed = $probeFail }
         rootGuard     = [ordered]@{ exitCode = $guard.code; passed = $guardPass; failed = $guardFail }
+        inspiration   = [ordered]@{ exitCode = $insp.code; passed = $inspPass; failed = $inspFail }
         gates         = [ordered]@{ total = $gate.Count; failed = $gateFail.Count }
         hints         = [ordered]@{ total = $info.Count; appliesToExitCode = $false }
         checks        = @($checks)
